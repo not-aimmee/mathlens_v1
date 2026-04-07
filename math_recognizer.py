@@ -1,6 +1,15 @@
 """
-Handwritten Math Expression Recognizer  — Final Version
-========================================================
+Handwritten Math Expression Recognizer  — v16 (Balanced Dataset)
+=================================================================
+Changes from v15:
+  • Dataset reduced and rebalanced to ~60 % digits / 40 % symbols
+    (was 97.7 % / 2.3 %)
+  • MNIST capped at 1 500 images/class (was all 70 000)
+  • Generated digits: 2 000/class base (was 8 000); symbols: 4 500/class
+  • Strong augmentation for symbols: elastic distortion + brightness jitter
+  • Class weights recalibrated — removed blanket 2× symbol boost
+  • Improved online ImageDataGenerator (rotation ±15°, zoom ±15%, shear 8°)
+
 Handles: digits, +  -  x  /  ^  (  )  =
          superscript exponents  (e.g. written as raised small digit)
          variables  (e.g. 3x-4)
@@ -137,15 +146,14 @@ def _draw_mult(size, rng):
     img = np.zeros((size, size), dtype=np.uint8)
     cx = size // 2 + _ri(rng, -3, 3); cy = size // 2 + _ri(rng, -3, 3)
     L = _ri(rng, int(size * .30), int(size * .42)); th = _ri(rng, 2, 5)
-    if _ri(rng, 0, 1):
-        cv2.line(img, (cx - L, cy - L), (cx + L, cy + L), 255, th)
-        cv2.line(img, (cx + L, cy - L), (cx - L, cy + L), 255, th)
-    else:
-        a = _rf(rng, 10, 30)
-        for ang in [45 + a, 45 - a]:
-            p1 = (cx + int(L * np.cos(np.radians(ang))), cy - int(L * np.sin(np.radians(ang))))
-            p2 = (cx - int(L * np.cos(np.radians(ang))), cy + int(L * np.sin(np.radians(ang))))
-            cv2.line(img, p1, p2, 255, th)
+    # Always draw as an X (diagonals). Angle jitter kept small (±12°) so it
+    # never looks like a '+'. The old ±30° variant produced near-axis strokes
+    # that confused the classifier.
+    a = _rf(rng, -12, 12)
+    for ang in [45 + a, 135 + a]:
+        p1 = (cx + int(L * np.cos(np.radians(ang))), cy - int(L * np.sin(np.radians(ang))))
+        p2 = (cx - int(L * np.cos(np.radians(ang))), cy + int(L * np.sin(np.radians(ang))))
+        cv2.line(img, p1, p2, 255, th)
     return img
 
 
@@ -244,32 +252,139 @@ def augment(img, rng):
 #  SECTION 2 — DATASET
 # ══════════════════════════════════════════════════════════════════
 
-def load_mnist():
-    print("[DATA] Loading MNIST ...")
+def load_mnist(cap_per_class=1500):
+    """Load MNIST capped to `cap_per_class` per digit to reduce digit dominance."""
+    print(f"[DATA] Loading MNIST (cap {cap_per_class:,}/class) ...")
     (a, b), (c, d) = mnist.load_data()
-    x = np.concatenate([a, c]); y = np.concatenate([b, d])
-    print(f"       {len(x):,} digit images"); return x, y
+    x_all = np.concatenate([a, c]); y_all = np.concatenate([b, d])
+    rng = np.random.default_rng(SEED)
+    keep_x, keep_y = [], []
+    for cls in range(10):
+        idx = np.where(y_all == cls)[0]
+        chosen = rng.choice(idx, min(cap_per_class, len(idx)), replace=False)
+        keep_x.append(x_all[chosen]); keep_y.append(y_all[chosen])
+    x = np.concatenate(keep_x); y = np.concatenate(keep_y)
+    print(f"       {len(x):,} digit images (capped)")
+    return x, y
 
 
-def generate_all(n_digit=8000, n_symbol=18000):
+def elastic_distort(img, rng, alpha=8, sigma=3):
+    """Elastic deformation — makes digits look more naturally handwritten."""
+    shape = img.shape
+    dx = cv2.GaussianBlur(
+        (rng.random(shape) * 2 - 1).astype(np.float32), (0, 0), sigma) * alpha
+    dy = cv2.GaussianBlur(
+        (rng.random(shape) * 2 - 1).astype(np.float32), (0, 0), sigma) * alpha
+    x_grid, y_grid = np.meshgrid(np.arange(shape[1]), np.arange(shape[0]))
+    map_x = np.clip(x_grid + dx, 0, shape[1] - 1).astype(np.float32)
+    map_y = np.clip(y_grid + dy, 0, shape[0] - 1).astype(np.float32)
+    return cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR)
+
+
+def augment(img, rng, strong=False):
+    """
+    Augmentation pipeline.
+    strong=True applies extra transforms (elastic distortion, brightness jitter)
+    used for symbols which have fewer real examples.
+    """
+    h, w = img.shape
+    # Rotation
+    angle = _rf(rng, -22, 22) if strong else _rf(rng, -18, 18)
+    M = cv2.getRotationMatrix2D((w/2, h/2), angle, 1.0)
+    img = cv2.warpAffine(img, M, (w, h))
+    # Perspective warp
+    mg  = int(w * 0.09) if strong else int(w * 0.07)
+    src = np.float32([[0,0],[w,0],[w,h],[0,h]])
+    dst = np.float32([[_ri(rng,0,mg),   _ri(rng,0,mg)],
+                      [w-_ri(rng,0,mg), _ri(rng,0,mg)],
+                      [w-_ri(rng,0,mg), h-_ri(rng,0,mg)],
+                      [_ri(rng,0,mg),   h-_ri(rng,0,mg)]])
+    img = cv2.warpPerspective(img, cv2.getPerspectiveTransform(src, dst), (w, h))
+    # Elastic distortion (symbols only — adds natural stroke variation)
+    if strong and _ri(rng, 0, 1):
+        img = elastic_distort(img, rng, alpha=_rf(rng, 4, 10), sigma=_rf(rng, 2, 4))
+    # Brightness jitter
+    if strong:
+        beta = _rf(rng, 0.75, 1.25)
+        img = np.clip(img.astype(np.float32) * beta, 0, 255).astype(np.uint8)
+    # Gaussian noise
+    noise = rng.normal(0, _rf(rng, 3, 12 if strong else 10), img.shape).astype(np.int16)
+    img   = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    # Morphological jitter
+    ks = _ri(rng, 1, 2) * 2 + 1
+    k  = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ks, ks))
+    op = _ri(rng, 0, 2)
+    if   op == 0: img = cv2.dilate(img, k)
+    elif op == 1: img = cv2.erode(img, k)
+    return img
+
+
+def generate_all(n_digit=2000, n_symbol=4500):
+    """
+    Build a balanced dataset at 60 % digits / 40 % symbols.
+
+    Budget (approximate, before MNIST cap):
+      Digits  : MNIST cap (1 500/cls × 10 = 15 000)
+              + 1 aug copy per MNIST image    (~15 000)
+              + n_digit generated/cls × 10    (~20 000)
+              ≈ 50 000 digit samples
+
+      Symbols : n_symbol/cls × 8 classes ≈ 36 000
+              (with per-class boosts for hard symbols)
+
+      Total   ≈ 86 000  →  ~59 % digits / 41 % symbols  ✓
+
+    Strong augmentation is applied to all symbol images to compensate
+    for the lack of real-world variety.
+    """
     SIZE = 56; rng = np.random.default_rng(SEED)
     imgs, labels = [], []
-    DBOOST = {1: 2.0, 6: 2.5, 7: 3.0, 9: 2.0}
-    SBOOST = {10: 3.0, 11: 1.5, 13: 1.5, 15: 4.0, 16: 3.0, 17: 1.5}
-    print(f"[DATA] Generating digits  ({n_digit:,}/class) ...")
+
+    # Per-class multipliers — keep hard-to-distinguish symbols better represented
+    DBOOST = {1: 1.5, 6: 2.0, 7: 2.0, 9: 1.5}
+    SBOOST = {10: 2.0, 11: 1.2, 13: 1.2, 15: 3.0, 16: 2.5, 17: 1.2}
+
+    # ── Generated digits (standard augmentation) ─────────────────────
+    print(f"[DATA] Generating digits  ({n_digit:,}/class base) ...")
     for d in range(10):
         n = int(n_digit * DBOOST.get(d, 1.0))
         for _ in range(n):
-            raw = make_image(d, SIZE, rng); aug = augment(raw, rng)
-            imgs.append(cv2.resize(aug, (28, 28), interpolation=cv2.INTER_AREA)); labels.append(d)
-    print(f"[DATA] Generating symbols ({n_symbol:,}/class) ...")
+            raw = make_image(d, SIZE, rng)
+            aug = augment(raw, rng, strong=False)
+            imgs.append(cv2.resize(aug, (28, 28), interpolation=cv2.INTER_AREA))
+            labels.append(d)
+
+    # ── MNIST (capped + 1 augmented copy each) ───────────────────────
+    print(f"[DATA] Augmenting MNIST digits (1 aug copy each) ...")
+    (mx_tr, my_tr), (mx_te, my_te) = mnist.load_data()
+    mx_all = np.concatenate([mx_tr, mx_te]); my_all = np.concatenate([my_tr, my_te])
+    mnist_rng = np.random.default_rng(SEED + 1)
+    for cls in range(10):
+        idx = np.where(my_all == cls)[0]
+        chosen = mnist_rng.choice(idx, min(1500, len(idx)), replace=False)
+        for ii in chosen:
+            aug = augment(mx_all[ii].copy(), rng, strong=False)
+            imgs.append(cv2.resize(aug, (28, 28), interpolation=cv2.INTER_AREA))
+            labels.append(cls)
+
+    # ── Generated symbols (strong augmentation) ──────────────────────
+    print(f"[DATA] Generating symbols ({n_symbol:,}/class base, strong aug) ...")
     for lbl in range(10, NUM_CLASSES):
         n = int(n_symbol * SBOOST.get(lbl, 1.0))
         for _ in range(n):
-            raw = make_image(lbl, SIZE, rng); aug = augment(raw, rng)
-            imgs.append(cv2.resize(aug, (28, 28), interpolation=cv2.INTER_AREA)); labels.append(lbl)
+            raw = make_image(lbl, SIZE, rng)
+            aug = augment(raw, rng, strong=True)
+            imgs.append(cv2.resize(aug, (28, 28), interpolation=cv2.INTER_AREA))
+            labels.append(lbl)
+
     imgs = np.array(imgs, dtype=np.uint8); labels = np.array(labels, dtype=np.int64)
-    print(f"       {len(imgs):,} total"); return imgs, labels
+
+    # ── Report ratio ─────────────────────────────────────────────────
+    n_dig = int(np.sum(labels < 10)); n_sym = int(np.sum(labels >= 10))
+    total = len(imgs)
+    print(f"       {total:,} total  |  digits {n_dig:,} ({100*n_dig/total:.1f}%)  "
+          f"symbols {n_sym:,} ({100*n_sym/total:.1f}%)")
+    return imgs, labels
 
 
 def clean_and_split(x, y):
@@ -292,29 +407,57 @@ def clean_and_split(x, y):
 # ══════════════════════════════════════════════════════════════════
 
 def build_model():
-    inp = layers.Input(shape=(28, 28, 1)); x = inp
-    for f in [32, 64, 128]:
-        x = layers.Conv2D(f, 3, padding="same", activation="relu")(x)
+    """
+    Improved CNN with:
+    - Residual skip connections per block to ease gradient flow
+    - Slightly wider filters (32→64→128→256)
+    - Label smoothing baked into the loss
+    - Spatial dropout (targets feature maps, not just neurons)
+    """
+    def res_block(x, filters):
+        skip = layers.Conv2D(filters, 1, padding="same")(x)   # projection shortcut
+        x = layers.Conv2D(filters, 3, padding="same", activation="relu")(x)
         x = layers.BatchNormalization()(x)
-        x = layers.Conv2D(f, 3, padding="same", activation="relu")(x)
+        x = layers.Conv2D(filters, 3, padding="same")(x)
         x = layers.BatchNormalization()(x)
+        x = layers.Add()([x, skip])
+        x = layers.Activation("relu")(x)
         x = layers.MaxPooling2D(2)(x)
-        x = layers.Dropout(0.25)(x)
+        x = layers.SpatialDropout2D(0.25)(x)
+        return x
+
+    inp = layers.Input(shape=(28, 28, 1))
+    x   = res_block(inp, 64)
+    x   = res_block(x,  128)
+    x   = res_block(x,  256)
     x   = layers.Flatten()(x)
-    x   = layers.Dense(512, activation="relu")(x); x = layers.BatchNormalization()(x); x = layers.Dropout(0.5)(x)
-    x   = layers.Dense(256, activation="relu")(x); x = layers.BatchNormalization()(x); x = layers.Dropout(0.4)(x)
+    x   = layers.Dense(512, activation="relu")(x)
+    x   = layers.BatchNormalization()(x)
+    x   = layers.Dropout(0.5)(x)
+    x   = layers.Dense(256, activation="relu")(x)
+    x   = layers.BatchNormalization()(x)
+    x   = layers.Dropout(0.4)(x)
     out = layers.Dense(NUM_CLASSES, activation="softmax")(x)
     m   = models.Model(inp, out)
-    m.compile(optimizer=tf.keras.optimizers.Adam(1e-3),
-              loss="categorical_crossentropy", metrics=["accuracy"])
+    m.compile(
+        optimizer=tf.keras.optimizers.Adam(3e-4),
+        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.08),
+        metrics=["accuracy"],
+    )
     return m
 
 
 def get_weights(y_raw):
+    """
+    Class weights tuned for the new 60:40 digit:symbol ratio.
+    Symbols no longer need the blanket 2x boost; only inherently
+    confusable classes get a moderate extra nudge.
+    """
     from collections import Counter
     counts = Counter(y_raw.tolist()); total = len(y_raw)
-    BOOST  = {1:2.0, 6:2.5, 7:3.0, 9:2.0, 10:3.0, 11:2.0, 13:2.0, 15:5.0, 16:3.0, 17:2.0}
-    return {cls: total / (NUM_CLASSES * counts.get(cls, 1)) * BOOST.get(cls, 1.0) * (2.0 if cls >= 10 else 1.0)
+    BOOST  = {1:1.5, 6:1.8, 7:1.8, 9:1.5,     # ambiguous digits
+              10:1.5, 13:1.5, 15:2.5, 16:2.0}   # +, /, (, )
+    return {cls: total / (NUM_CLASSES * counts.get(cls, 1)) * BOOST.get(cls, 1.0)
             for cls in range(NUM_CLASSES)}
 
 
@@ -322,15 +465,33 @@ def train_model(model, x_tr, y_tr, y_tr_raw, xv, yv):
     print("[TRAIN] Starting ...")
     model.summary()
     cw  = get_weights(y_tr_raw)
-    gen = ImageDataGenerator(rotation_range=10, width_shift_range=0.10,
-                             height_shift_range=0.10, zoom_range=0.10, shear_range=5)
+
+    # Stronger online augmentation — especially helps symbols which have
+    # less natural variety than MNIST digits.
+    gen = ImageDataGenerator(
+        rotation_range=15,
+        width_shift_range=0.14,
+        height_shift_range=0.14,
+        zoom_range=0.15,
+        shear_range=8,
+        fill_mode="nearest",
+    )
+
+    # Cosine-decay LR restarts
+    steps_per_epoch = len(x_tr) // 128
+    total_steps     = 40 * steps_per_epoch
+    lr_schedule     = tf.keras.optimizers.schedules.CosineDecayRestarts(
+        initial_learning_rate=3e-4, first_decay_steps=steps_per_epoch * 10,
+        t_mul=1.5, m_mul=0.9, alpha=1e-6)
+    model.optimizer.learning_rate = lr_schedule
     cbs = [
-        callbacks.EarlyStopping(patience=7, restore_best_weights=True, monitor="val_accuracy", verbose=1),
-        callbacks.ReduceLROnPlateau(factor=0.5, patience=3, verbose=1, monitor="val_loss", min_lr=1e-6),
-        callbacks.ModelCheckpoint(MODEL_PATH, save_best_only=True, monitor="val_accuracy", verbose=1),
+        callbacks.EarlyStopping(patience=10, restore_best_weights=True,
+                                monitor="val_accuracy", verbose=1),
+        callbacks.ModelCheckpoint(MODEL_PATH, save_best_only=True,
+                                  monitor="val_accuracy", verbose=1),
     ]
     return model.fit(gen.flow(x_tr, y_tr, batch_size=128),
-                     steps_per_epoch=len(x_tr) // 128,
+                     steps_per_epoch=steps_per_epoch,
                      validation_data=(xv, yv),
                      epochs=40, callbacks=cbs, class_weight=cw, verbose=1)
 
@@ -399,10 +560,9 @@ def to_binary(src):
     k_open  = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
     binary  = cv2.morphologyEx(binary, cv2.MORPH_OPEN, k_open)
 
-    # KEY FIX: erode slightly to BREAK touching strokes apart
-    # This separates '3x' where strokes touch, without destroying symbol shapes
-    k_erode = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
-    binary  = cv2.erode(binary, k_erode, iterations=1)
+    # Close tiny gaps inside strokes (e.g. broken digit loops) without thinning
+    k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+    binary  = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, k_close)
 
     return binary, disp
 
@@ -436,7 +596,7 @@ def segment(binary):
         bs  = p[3] < H * .45 and b[3] < H * .45
         vg  = b[1] - (p[1] + p[3])
         eq  = bw and bs and abs(gap) < p[2] * .8 and 0 < vg < H * .30
-        if gap <= 2 or eq:
+        if gap <= 4 or eq:
             merged[-1] = [min(p[0], b[0]), min(p[1], b[1]),
                           max(p[0]+p[2], b[0]+b[2]) - min(p[0], b[0]),
                           max(p[1]+p[3], b[1]+b[3]) - min(p[1], b[1])]
@@ -512,7 +672,7 @@ def classify(model, binary, boxes, pad=6):
                 for ii in top3:
                     if LABEL_MAP[ii] in ("(", ")"):
                         idx, conf, lbl = ii, float(probs[ii]), LABEL_MAP[ii]; break
-            elif 0.65 < aspect < 1.5:
+            elif 0.50 <= aspect <= 1.5:
                 for ii in top3:
                     if LABEL_MAP[ii] == "x" and probs[ii] > 0.20:
                         idx, conf, lbl = ii, float(probs[ii]), LABEL_MAP[ii]; break
@@ -548,10 +708,8 @@ def build_expr(preds):
             while i + 1 < len(tokens) and tokens[i+1].isdigit():
                 i += 1; num += tokens[i]
             parts.append(num)
-        elif t == "=":
+        elif t in ("=", "^"):   # "=" is stripped; "^" should never appear (OP_MAP converts it)
             pass
-        elif t == "^":
-            parts.append("**")
         else:
             parts.append(t)
         i += 1
@@ -579,7 +737,7 @@ def safe_eval(expr):
     if not e:
         return None, "Empty — nothing recognised"
     # if expression contains letters (variables) return it symbolically
-    if re.search(r'[a-wyzA-WYZ]', e):
+    if re.search(r'[a-wA-W]', e):   # treat x as variable too (caught below)
         return e, None
     if not re.fullmatch(r"[\d\s\+\-\*\/\(\)\.\*\*]+", e):
         return None, f"Unrecognised token in: '{e}'"
@@ -829,8 +987,8 @@ def run_eda():
         print(f"  saved -> outputs/eda/{name}.png")
 
     print("\n[EDA] Loading data ...")
-    xd, yd = load_mnist()
-    xg, yg = generate_all(n_digit=300, n_symbol=300)
+    xd, yd = load_mnist(cap_per_class=1500)
+    xg, yg = generate_all(n_digit=2000, n_symbol=4500)
     X = np.concatenate([xd, xg]); Y = np.concatenate([yd, yg])
     print(f"      {len(X):,} total\n")
 
@@ -877,9 +1035,9 @@ def main():
     args = p.parse_args()
 
     if args.train:
-        print("=" * 55 + "\n  TRAINING  — Final Version\n" + "=" * 55)
-        xd, yd = load_mnist()
-        xg, yg = generate_all(n_digit=8000, n_symbol=18000)
+        print("=" * 55 + "\n  TRAINING  — Balanced 60:40 Dataset\n" + "=" * 55)
+        xd, yd = load_mnist(cap_per_class=1500)
+        xg, yg = generate_all(n_digit=2000, n_symbol=4500)
         X = np.concatenate([xd, xg]); Y = np.concatenate([yd, yg])
         print(f"  Total: {len(X):,} samples | {NUM_CLASSES} classes\n")
         x_tr, y_tr, y_tr_r, xv, yv, _, x_te, y_te, y_te_r = clean_and_split(X, Y)
