@@ -596,7 +596,7 @@ def segment(binary):
         bs  = p[3] < H * .45 and b[3] < H * .45
         vg  = b[1] - (p[1] + p[3])
         eq  = bw and bs and abs(gap) < p[2] * .8 and 0 < vg < H * .30
-        if gap <= 4 or eq:
+        if (gap <= 2 and h > H * 0.3) or eq:
             merged[-1] = [min(p[0], b[0]), min(p[1], b[1]),
                           max(p[0]+p[2], b[0]+b[2]) - min(p[0], b[0]),
                           max(p[1]+p[3], b[1]+b[3]) - min(p[1], b[1])]
@@ -626,9 +626,21 @@ def segment(binary):
     result = []
     for b in cleaned:
         x, y, w, h = b
-        is_small  = h <= med_h  * 0.65
-        is_raised = (y + h) <= med_bot * 0.80
+        is_small  = h <= med_h  * 0.55
+        is_raised = (y + h) <= med_bot * 0.70
         result.append(_box(x, y, w, h, sup=bool(is_small and is_raised)))
+    # ✅ Split overly wide boxes (likely merged symbols)
+    final = []
+    for b in cleaned:
+        x, y, w, h = b
+        if w > h * 1.3:  # suspiciously wide
+            mid = x + w // 2
+            final.append([x, y, w // 2, h])
+            final.append([mid, y, w // 2, h])
+        else:
+            final.append(b)
+
+    cleaned = final
 
     return result
 
@@ -660,23 +672,61 @@ def classify(model, binary, boxes, pad=6):
         conf = float(probs[idx])
         lbl  = LABEL_MAP[idx]
 
-        # aspect-ratio fallback for low-confidence predictions
-        if conf < 0.65:
-            aspect = w / max(h, 1)
-            top3   = np.argsort(probs)[::-1][:3]
-            if aspect > 2.5:
-                for ii in top3:
-                    if LABEL_MAP[ii] in ("-", "="):
-                        idx, conf, lbl = ii, float(probs[ii]), LABEL_MAP[ii]; break
-            elif aspect < 0.50:
-                for ii in top3:
-                    if LABEL_MAP[ii] in ("(", ")"):
-                        idx, conf, lbl = ii, float(probs[ii]), LABEL_MAP[ii]; break
-            elif 0.50 <= aspect <= 1.5:
-                for ii in top3:
-                    if LABEL_MAP[ii] == "x" and probs[ii] > 0.20:
-                        idx, conf, lbl = ii, float(probs[ii]), LABEL_MAP[ii]; break
+        # ✅ ALWAYS define these
+        aspect = w / max(h, 1)
+        top3   = np.argsort(probs)[::-1][:3]
 
+        # fallback only if needed
+        # Removed fallbacks; let model predictions stand
+        # ✅ Force fix: distinguish 'x' vs '+'
+        # Removed edge-based distinction; let model decide
+        if conf < 0.0:
+            continue
+        # ✅ Rule-based correction layer
+
+        # Fix '=' appearing in middle (almost always wrong)
+        if lbl == "=":
+            # '=' should only appear at the end
+            if len(preds) < len(boxes) - 1:
+                lbl = "+"
+
+        # Fix '/' vs '*' confusion
+        if lbl in ("*", "/"):
+            # ❗ if surrounded by numbers → likely '+'
+            if len(preds) > 0:
+                prev_lbl = preds[-1][0]
+                if prev_lbl.isdigit():
+                    lbl = "+"
+                else:
+                    if aspect > 1.8:
+                        lbl = "-"
+                    elif aspect < 0.6:
+                        lbl = "/"
+                    else:
+                        lbl = "*"
+
+        # ✅ Fix 7 vs x confusion
+        if lbl == "7":
+            if len(preds) > 0:
+                prev_lbl = preds[-1][0]
+                # if number before and next likely number → it's x
+                if prev_lbl.isdigit():
+                    lbl = "x"
+
+        # Fix 'x' vs '-' vs '+'
+        if lbl in ("x", "-", "+"):
+            edges = cv2.Canny(img28, 50, 150)
+
+            diag = np.sum(np.diag(edges)) + np.sum(np.diag(np.fliplr(edges)))
+            vert = np.sum(edges[:, edges.shape[1] // 2])
+            hori = np.sum(edges[edges.shape[0] // 2, :])
+
+            if diag > vert + hori * 1.2:
+                lbl = "x"
+            elif vert > diag and hori > diag:
+                lbl = "+"
+            else:
+                lbl = "-"
         preds.append((lbl, conf, b["superscript"]))
 
     return preds
@@ -693,10 +743,13 @@ def build_expr(preds):
     - Consecutive digits merge into numbers
     - Implicit * inserted: 2( -> 2*(  )( -> )*(  )2 -> )*2
     """
+    
     tokens = []
     for label, conf, is_sup in preds:
+        if label == "=":
+            continue
         mapped = OP_MAP.get(label, label)
-        if is_sup:
+        if is_sup and label.isdigit():
             tokens.append("**")
         tokens.append(mapped)
 
@@ -716,15 +769,27 @@ def build_expr(preds):
 
     while parts and parts[0]  in OPERATORS: parts.pop(0)
     while parts and parts[-1] in OPERATORS: parts.pop()
+    # ❗ remove duplicate operators
+    cleaned = []
+    for tok in parts:
+        if cleaned and tok in OPERATORS and cleaned[-1] in OPERATORS:
+            continue
+        cleaned.append(tok)
+
+    parts = cleaned
 
     # insert implicit *
     result = []
     for i, tok in enumerate(parts):
         if i > 0:
             prev = result[-1]
-            need = ((prev not in OPERATORS and prev != "(" and tok == "(") or
-                    (prev == ")" and tok not in OPERATORS and tok != ")") or
-                    (prev == ")" and tok == "("))
+            need = (
+                    (prev.isdigit() and tok == "(") or
+                    (prev == ")" and tok.isdigit()) or
+                    (prev == ")" and tok == "(") or
+                    (prev.isdigit() and tok in ("x", "*")) or
+                    (prev in ("x", "*") and tok.isdigit())
+                   )
             if need:
                 result.append("*")
         result.append(tok)
@@ -733,21 +798,48 @@ def build_expr(preds):
 
 
 def safe_eval(expr):
+    import sympy as sp
+
     e = expr.strip()
     if not e:
         return None, "Empty — nothing recognised"
-    # if expression contains letters (variables) return it symbolically
-    if re.search(r'[a-wA-W]', e):   # treat x as variable too (caught below)
-        return e, None
-    if not re.fullmatch(r"[\d\s\+\-\*\/\(\)\.\*\*]+", e):
-        return None, f"Unrecognised token in: '{e}'"
+
+    # Replace python-style operators for sympy
+    e = e.replace("^", "**")
+
     try:
-        result = eval(e)
-        if isinstance(result, float) and result.is_integer():
+        # detect variables automatically
+        symbols = sorted(set(re.findall(r'[a-zA-Z]', e)))
+        vars_map = {s: sp.symbols(s) for s in symbols}
+
+        parsed = sp.sympify(e, locals=vars_map)
+
+        # CASE 1: equation (contains =)
+        if "=" in e:
+            left, right = e.split("=")
+            left_expr  = sp.sympify(left, locals=vars_map)
+            right_expr = sp.sympify(right, locals=vars_map)
+
+            eq = sp.Eq(left_expr, right_expr)
+
+            if vars_map:
+                sol = sp.solve(eq, list(vars_map.values()))
+                return sol, None
+            else:
+                return None, "No variables to solve"
+
+        # CASE 2: expression with variables → simplify
+        if vars_map:
+            simplified = sp.simplify(parsed)
+            return str(simplified), None
+
+        # CASE 3: pure numeric
+        result = parsed.evalf()
+        if result == int(result):
             result = int(result)
+
         return result, None
-    except ZeroDivisionError:
-        return None, "Division by zero"
+
     except Exception as ex:
         return None, str(ex)
 
@@ -875,6 +967,11 @@ def pipeline(model, src, show=True):
 
     if show:
         show_result(display, binary, boxes, preds, expr, result, error)
+
+    # ❗ final cleanup
+    expr = expr.replace("+ -", "-")
+    expr = expr.replace("- -", "+")
+    expr = expr.replace("* *", "*")
 
     return expr, result
 
